@@ -280,7 +280,7 @@ func (c *Client) ReadMessages(ctx context.Context, msgChan chan<- []byte) error 
 
 	// 啟動 ping goroutine
 	pingCtx, pingCancel := context.WithCancel(ctx)
-	defer pingCancel() // ← 移到這裡
+	defer pingCancel()
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
@@ -309,7 +309,6 @@ func (c *Client) ReadMessages(ctx context.Context, msgChan chan<- []byte) error 
 			msgChan <- message
 		}
 	}
-	// 刪掉這行：defer pingCancel()
 }
 
 // Close 關閉連接
