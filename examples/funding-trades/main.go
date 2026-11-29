@@ -17,7 +17,7 @@ import (
 
 func main() {
 	symbol := flag.String("symbol", "fUSD", "funding symbol, for example fUSD or fUST")
-	limit := flag.Int("limit", 20, "number of trades to fetch (max 10000)")
+	limit := flag.Int("limit", 20, "number of trades to fetch")
 	flag.Parse()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -33,15 +33,15 @@ func main() {
 		log.Fatal(err)
 	}
 
-	fmt.Printf("%-20s %-5s %-14s %-6s %s\n", "time (UTC)", "side", "daily rate", "days", "amount")
+	fmt.Printf("%-20s %-8s %-14s %-6s %s\n", "time (UTC)", "side", "daily rate", "days", "amount")
 	for _, t := range trades {
-		side := "offer"
+		side := "provided" // positive AMOUNT
 		if t.IsBid {
-			side = "bid"
+			side = "taken" // negative AMOUNT
 		}
 		ts := time.UnixMilli(t.MTS).UTC().Format("2006-01-02 15:04:05")
-		// Rate is a daily fraction. Multiply by 100 for a daily percentage;
-		// do not multiply by 365 and call it a return.
-		fmt.Printf("%-20s %-5s %-14.8f %-6d %.2f\n", ts, side, t.Rate, t.Period, t.Amount)
+		// In our use Rate is consistent with a daily fraction (not documented
+		// for this endpoint); multiply by 100 for a daily percentage.
+		fmt.Printf("%-20s %-8s %-14.8f %-6d %.2f\n", ts, side, t.Rate, t.Period, t.Amount)
 	}
 }

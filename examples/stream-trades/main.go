@@ -44,8 +44,8 @@ func main() {
 		case err := <-readErr:
 			log.Fatal(err)
 		case msg := <-messages:
-			// Frames are the documented Bitfinex v2 format: an event object,
-			// a snapshot array, "hb" heartbeats, or "fte"/"ftu" trade updates.
+			// Frames are raw Bitfinex v2 WebSocket messages: event objects and
+			// channel arrays such as snapshots and trade updates.
 			fmt.Println(string(msg))
 			seen++
 		}
