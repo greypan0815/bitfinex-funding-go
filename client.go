@@ -15,7 +15,7 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// Client Bitfinex API 客戶端
+// Client is a client for the public Bitfinex REST and WebSocket APIs.
 type Client struct {
 	restHost   string
 	wssHost    string
@@ -24,7 +24,9 @@ type Client struct {
 	mu         sync.RWMutex
 	logger     *logrus.Logger
 
-	// REST 請求節流（Bitfinex 公開 API 約 10–90 req/min，超限會封鎖 60s）
+	// REST request throttling. Bitfinex documents per-endpoint limits and a
+	// 60-second IP block when they are exceeded; see
+	// https://docs.bitfinex.com/docs/requirements-and-limitations
 	rateLimitMu       sync.Mutex
 	rateLimitedUntil  time.Time
 	lastRESTRequest   time.Time
@@ -32,12 +34,14 @@ type Client struct {
 	rateLimitCooldown time.Duration
 }
 
-// NewClient 創建新的 Bitfinex 客戶端
+// NewClient creates a Bitfinex client with a 3-second minimum spacing between
+// REST requests. It logs nothing unless you call SetLogger.
 func NewClient(restHost, wssHost string) *Client {
 	return NewClientWithRESTInterval(restHost, wssHost, 3*time.Second)
 }
 
-// NewClientWithRESTInterval 創建 Bitfinex 客戶端並設定 REST 最小請求間隔
+// NewClientWithRESTInterval creates a client with a custom minimum spacing
+// between REST requests. Values <= 0 fall back to 3 seconds.
 func NewClientWithRESTInterval(restHost, wssHost string, minRESTInterval time.Duration) *Client {
 	if minRESTInterval <= 0 {
 		minRESTInterval = 3 * time.Second
@@ -48,10 +52,27 @@ func NewClientWithRESTInterval(restHost, wssHost string, minRESTInterval time.Du
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
-		logger:            logrus.New(),
+		logger:            newSilentLogger(),
 		minRESTInterval:   minRESTInterval,
 		rateLimitCooldown: 60 * time.Second,
 	}
+}
+
+// newSilentLogger returns a logger that discards everything.
+func newSilentLogger() *logrus.Logger {
+	l := logrus.New()
+	l.SetOutput(io.Discard)
+	return l
+}
+
+// SetLogger replaces the client's logger. The default logger discards all
+// output. Passing nil restores the silent default. Call it before using the
+// client from multiple goroutines.
+func (c *Client) SetLogger(l *logrus.Logger) {
+	if l == nil {
+		l = newSilentLogger()
+	}
+	c.logger = l
 }
 
 func (c *Client) waitForRESTSlot(ctx context.Context) error {
@@ -105,8 +126,12 @@ func (c *Client) markRateLimited() {
 	c.rateLimitedUntil = time.Now().Add(c.rateLimitCooldown)
 }
 
-// FetchFundingTrades 獲取資金交易數據
-// sort: -1 由新到舊（首次抓最新片段），1 由舊到新（後續嚴格遞增）
+// FetchFundingTrades fetches public funding trades for symbol (for example
+// "fUSD") from /trades/{symbol}/hist.
+// sort: -1 returns newest first, 1 returns oldest first.
+//
+// Rates and amounts are parsed as float64. A row whose numbers cannot be
+// parsed makes the call return an error instead of being turned into zeros.
 func (c *Client) FetchFundingTrades(ctx context.Context, symbol string, startTS *int64, limit int, sort int) ([]FundingTrade, error) {
 	url := fmt.Sprintf("%s/trades/%s/hist", c.restHost, symbol)
 
@@ -127,7 +152,7 @@ func (c *Client) FetchFundingTrades(ctx context.Context, symbol string, startTS 
 		return nil, err
 	}
 
-	c.logger.Infof("Bitfinex API 請求: %s", req.URL.String())
+	c.logger.Debugf("Bitfinex API request: %s", req.URL.String())
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -154,21 +179,37 @@ func (c *Client) FetchFundingTrades(ctx context.Context, symbol string, startTS 
 		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 
-	c.logger.Infof("Bitfinex API 回應: 收到 %d 筆原始數據", len(rawTrades))
+	c.logger.Debugf("Bitfinex API response: %d raw rows", len(rawTrades))
 
 	trades := make([]FundingTrade, 0, len(rawTrades))
 	for _, raw := range rawTrades {
 		if len(raw) < 5 {
-			c.logger.Warnf("跳過格式不正確的數據: %v", raw)
+			c.logger.Warnf("skipping malformed row: %v", raw)
 			continue
 		}
 
-		// Bitfinex API 返回格式: [ID, MTS, AMOUNT, RATE, PERIOD]
-		id, _ := strconv.ParseInt(fmt.Sprintf("%.0f", raw[0]), 10, 64)
-		mts, _ := strconv.ParseInt(fmt.Sprintf("%.0f", raw[1]), 10, 64)
-		amount, _ := strconv.ParseFloat(fmt.Sprintf("%v", raw[2]), 64)
-		rate, _ := strconv.ParseFloat(fmt.Sprintf("%v", raw[3]), 64)
-		period, _ := strconv.Atoi(fmt.Sprintf("%.0f", raw[4]))
+		// Row layout: [ID, MTS, AMOUNT, RATE, PERIOD]
+		// https://docs.bitfinex.com/reference/rest-public-trades
+		id, err := strconv.ParseInt(fmt.Sprintf("%.0f", raw[0]), 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid trade ID %v: %w", raw[0], err)
+		}
+		mts, err := strconv.ParseInt(fmt.Sprintf("%.0f", raw[1]), 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid MTS %v in trade %d: %w", raw[1], id, err)
+		}
+		amount, err := strconv.ParseFloat(fmt.Sprintf("%v", raw[2]), 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid AMOUNT %v in trade %d: %w", raw[2], id, err)
+		}
+		rate, err := strconv.ParseFloat(fmt.Sprintf("%v", raw[3]), 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid RATE %v in trade %d: %w", raw[3], id, err)
+		}
+		period, err := strconv.Atoi(fmt.Sprintf("%.0f", raw[4]))
+		if err != nil {
+			return nil, fmt.Errorf("invalid PERIOD %v in trade %d: %w", raw[4], id, err)
+		}
 
 		trade := FundingTrade{
 			ID:     id,
@@ -182,11 +223,11 @@ func (c *Client) FetchFundingTrades(ctx context.Context, symbol string, startTS 
 		trades = append(trades, trade)
 	}
 
-	c.logger.Infof("Bitfinex API 處理完成: %s 轉換為 %d 筆交易", symbol, len(trades))
+	c.logger.Debugf("Bitfinex API: converted %d rows for %s", len(trades), symbol)
 	return trades, nil
 }
 
-// ConnectWebSocket 連接到 WebSocket
+// ConnectWebSocket opens the WebSocket connection, closing any previous one.
 func (c *Client) ConnectWebSocket(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -208,7 +249,7 @@ func (c *Client) ConnectWebSocket(ctx context.Context) error {
 	return nil
 }
 
-// SubscribeToTrades 訂閱交易數據
+// SubscribeToTrades subscribes to the "trades" channel for symbol.
 func (c *Client) SubscribeToTrades(symbol string) error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -223,11 +264,11 @@ func (c *Client) SubscribeToTrades(symbol string) error {
 		"symbol":  symbol,
 	}
 
-	c.logger.Infof("發送訂閱消息: %+v", subscribeMsg)
+	c.logger.Debugf("sending subscribe message: %+v", subscribeMsg)
 	return c.wsConn.WriteJSON(subscribeMsg)
 }
 
-// UnsubscribeByChanID 透過 channelId 退訂指定頻道
+// UnsubscribeByChanID unsubscribes from a channel by its channel ID.
 func (c *Client) UnsubscribeByChanID(chanID int) error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -240,11 +281,11 @@ func (c *Client) UnsubscribeByChanID(chanID int) error {
 		"event":  "unsubscribe",
 		"chanId": chanID,
 	}
-	c.logger.Infof("發送退訂消息: %+v", msg)
+	c.logger.Debugf("sending unsubscribe message: %+v", msg)
 	return c.wsConn.WriteJSON(msg)
 }
 
-// SubscribeToBook 訂閱訂單簿數據
+// SubscribeToBook subscribes to the raw "book" channel for symbol.
 func (c *Client) SubscribeToBook(symbol string) error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -262,7 +303,8 @@ func (c *Client) SubscribeToBook(symbol string) error {
 	return c.wsConn.WriteJSON(subscribeMsg)
 }
 
-// ReadMessages 讀取 WebSocket 消息
+// ReadMessages reads raw WebSocket frames into msgChan until ctx is cancelled
+// or the connection fails. It also sends keep-alive pings every 30 seconds.
 func (c *Client) ReadMessages(ctx context.Context, msgChan chan<- []byte) error {
 	c.mu.RLock()
 	conn := c.wsConn
@@ -278,9 +320,9 @@ func (c *Client) ReadMessages(ctx context.Context, msgChan chan<- []byte) error 
 		return conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 	})
 
-	// 啟動 ping goroutine
+	// Keep-alive ping goroutine.
 	pingCtx, pingCancel := context.WithCancel(ctx)
-	defer pingCancel() // ← 移到這裡
+	defer pingCancel()
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
@@ -306,13 +348,16 @@ func (c *Client) ReadMessages(ctx context.Context, msgChan chan<- []byte) error 
 			if err != nil {
 				return fmt.Errorf("failed to read message: %w", err)
 			}
-			msgChan <- message
+			select {
+			case msgChan <- message:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 	}
-	// 刪掉這行：defer pingCancel()
 }
 
-// Close 關閉連接
+// Close closes the WebSocket connection, if any.
 func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -323,14 +368,14 @@ func (c *Client) Close() error {
 	return nil
 }
 
-// IsConnected 檢查是否已連接
+// IsConnected reports whether a WebSocket connection has been opened.
 func (c *Client) IsConnected() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.wsConn != nil
 }
 
-// RetryWithBackoff 帶指數退避的重試機制（修復版本）
+// RetryWithBackoff retries operation with exponential backoff and jitter.
 func (c *Client) RetryWithBackoff(ctx context.Context, operation func() error, maxRetries int) error {
 	var lastErr error
 	for attempt := 0; attempt < maxRetries; attempt++ {
@@ -341,9 +386,9 @@ func (c *Client) RetryWithBackoff(ctx context.Context, operation func() error, m
 		}
 
 		if attempt < maxRetries-1 {
-			// 指數退避：0.5s, 1s, 2s, 4s...
+			// Exponential backoff: 0.5s, 1s, 2s, 4s...
 			backoff := time.Duration(1<<attempt) * 500 * time.Millisecond
-			// 添加隨機抖動
+			// Add random jitter.
 			jitter := time.Duration(rand.Intn(100)) * time.Millisecond
 			sleepTime := backoff + jitter
 
